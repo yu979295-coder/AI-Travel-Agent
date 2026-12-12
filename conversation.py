@@ -98,7 +98,7 @@ def requested_city(message, directory):
         explicit = re.fullmatch(r"(?:目的地(?:改为|改成|换成|设为|选|是|为)|改去|换去)([\u4e00-\u9fff]{2,6})[！。!]?", text)
     if not explicit:
         explicit = re.search(r"(?:目的地(?:改为|改成|换成|设为|是)|改去|换去|前往|打算去|准备去|想去|要去|去)([\u4e00-\u9fffA-Za-z·-]{2,24}?)(?=[，。！,!?？]|$)", text)
-    if not explicit and not re.match(rf"(?:第|我|想|计划|安排|总共|游玩|玩|只玩|改|缩短|延长|这次|行程|骑行|全程|{_DURATION})", text):
+    if not explicit and not _ORDINAL.search(text) and not re.match(rf"(?:如果|假如|要是|第|我|想|计划|安排|总共|游玩|玩|只玩|改|缩短|延长|这次|行程|骑行|全程|{_DURATION})", text):
         explicit = re.match(rf"([\u4e00-\u9fffA-Za-z·-]{{2,24}}?)(?={_DURATION}|自由行|怎么玩|攻略)", text)
     if not explicit or re.search(r"不(?:打算|想|要)?$|别$|取消$", text[:explicit.start()]):
         return None, ""
@@ -153,7 +153,9 @@ def parse_local(message: str, req: dict, catalog: dict, prior: dict | None):
             elif delta < 0:
                 delta += 7
             patch["date"] = (today + timedelta(days=delta)).isoformat()
-    duration = re.search(rf"({_INTEGER})(?:天|日游)", _ORDINAL.sub("", text))
+    # “第三天轻松点，其他两天不动” describes scope, not a two-day trip.
+    duration_text = re.sub(rf"(?:其[他它余]|剩[下余]|另外|前面?|后面?)({_INTEGER})天", "", text)
+    duration = re.search(rf"({_INTEGER})(?:天|日游)", _ORDINAL.sub("", duration_text))
     if duration:
         patch["days"] = int(number(duration[1]))
     for key, pattern in (("people", rf"({_NUMBER})(?:个)?(?:人|位游客)"),
@@ -192,7 +194,7 @@ def parse_local(message: str, req: dict, catalog: dict, prior: dict | None):
             patch["arrival"] = ident
         elif re.search(r"赶|送|到|去", near):
             patch["departure"] = ident
-    if "下雨" in text or "有雨" in text or "雨天" in text:
+    if re.search(r"模拟|演示|切换.{0,4}场景", text) and re.search(r"下雨|有雨|雨天|降雨", text):
         patch["scenario"] = "rain"
     if "恢复常规" in text or "取消模拟" in text:
         patch["scenario"] = "normal"

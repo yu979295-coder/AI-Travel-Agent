@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from execution import step
 from places import catalog as city_catalog
 from schemas import MAX_TRIP_DAYS, TransportPreference
 
@@ -347,8 +348,19 @@ def _venue_bulletins(catalog, dates):
 
 def collect_context(req, catalog):
     dates = _date_range(req)
-    weather, sources = _weather(req, catalog, dates)
-    venues, bulletins = _venue_bulletins(catalog, dates)
+    with step("核对出游天气") as action:
+        weather, sources = _weather(req, catalog, dates)
+        if req.get("scenario") == "rain":
+            action.finish("按你选择的午后降雨演示安排，未使用实际预报。", "notice")
+        elif weather:
+            action.finish(f"和风天气提供 {len(weather)}/{len(dates)} 天的部分或全部逐小时预报。",
+                          "done" if len(weather) == len(dates) else "notice")
+        else:
+            action.finish("没有可用的逐小时预报，未将缺失数据视为晴天。", "notice")
+    with step("核对场馆与排队信息") as action:
+        venues, bulletins = _venue_bulletins(catalog, dates)
+        count = sum(len(day) for day in venues.values())
+        action.finish(f"核对 {count} 条场馆记录、{len(req.get('reports', []))} 条现场反馈，其余排队时间按时段估算。")
     sources.extend(bulletins)
     sources.append("交通 · 缺少道路数据的路段按两站坐标估算，并预留候车时间。")
     scenario = req.get("scenario", "normal")
@@ -978,13 +990,35 @@ def _validated_action(action, args, request, catalog, selection):
 def _parse_action(model_message, request, catalog):
     calls = model_message.get("tool_calls")
     if calls:
-        if not isinstance(calls, list) or len(calls) != 1 or calls[0].get("type") != "function":
+        # Validate the entire batch before acting. An invalid or conflicting
+        # batch must never leave a partially applied plan change.
+        if not isinstance(calls, list) or not 1 <= len(calls) <= 4:
             return None
-        fn = calls[0]["function"]
-        action = {"update_trip": "update", "inspect_itinerary": "inspect", "ask_traveler": "clarify"}.get(fn["name"])
-        if not action:
+        actions = []
+        for call in calls:
+            if not isinstance(call, dict) or call.get("type") != "function":
+                return None
+            fn = call["function"]
+            action = {"update_trip": "update", "inspect_itinerary": "inspect", "ask_traveler": "clarify"}.get(fn["name"])
+            parsed = _validated_action(action, json.loads(fn["arguments"]), request, catalog, "tool")
+            if not parsed:
+                return None
+            actions.append(parsed)
+        if len(actions) == 1:
+            return actions[0]
+        updates = [a for a in actions if a["action"] == "update"]
+        prompts = [a for a in actions if a["action"] == "clarify"]
+        if prompts:
+            # A provider may save the known preferences and ask for the
+            # missing hotel in one turn. No route may run until it is supplied.
+            if (len(actions) == 2 and len(updates) == 1 and prompts[0]["reply"] == _QUESTIONS[0]
+                    and not request.get("hotel") and not updates[0]["patch"].get("hotel")):
+                return {**updates[0], "reply": prompts[0]["reply"]}
             return None
-        return _validated_action(action, json.loads(fn["arguments"]), request, catalog, "tool")
+        if len(updates) > 1:
+            return None
+        first = updates[0] if updates else actions[0]
+        return {**first, "queries": [a for a in actions if a is not first]}
     text = model_message.get("content")
     if not isinstance(text, str):
         return None
@@ -996,7 +1030,7 @@ def _parse_action(model_message, request, catalog):
 
 
 def interpret_with_model(message, request, catalog, history=None):
-    """Select one bounded tool. The calling workflow reads or changes the actual itinerary."""
+    """Select bounded tools. The workflow queries live data and computes the actual itinerary."""
     if not capabilities()["model"]:
         return None
     base = (_env("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
@@ -1010,7 +1044,8 @@ def interpret_with_model(message, request, catalog, history=None):
         return None
     city_name = catalog.get("city", "当前目的地")
     system = (
-        f"你是旅行助手，当前目的地为{city_name}。每次选择一个工具：更新行程、查询当前行程或询问游客。只修改用户明确提出的字段，未指定的信息保持现状。"
+        f"你是旅行助手，当前目的地为{city_name}。一条消息可以包含多件事，合并为至多一次更新行程，再按需查询不同主题，工具总数不超过四个。"
+        "缺少住处时可先提交已知偏好再追问住处，其他追问单独调用。只修改用户明确提出的字段，未指定的信息保持现状。"
         "不自行填写住处，不回答或承诺路程、票价、余票、天气或排程结果。入住地点只从 hotels 中匹配，"
         "名称无法匹配就请用户用界面定位具体地址；不猜坐标。只使用当前目的地目录中的地点。"
         "字段 hotel=住处ID；arrival/departure=首日出发／末日终点ID；nightHotels=每晚住处ID列表；"
@@ -1022,7 +1057,8 @@ def interpret_with_model(message, request, catalog, history=None):
         "lunch={day,time,minutes,place}（地点取目录ID；取消时用null）；"
         "replan={day,time,at,completed}（用户说明当前位置和时间才使用，已完成景点用ID，不假设）。"
         "询问天气或天气相关建议时选择 inspect_itinerary 的 weather 主题，由天气服务回答。"
-        "用户报告已经下雨并要求调整时选择 update_trip。询问行程风险、排队、费用、携带物或顺序时选择 inspect_itinerary。"
+        "提到天气时不要改变出发日期，不要自动模拟。单日调整不能修改全程节奏或总天数。"
+        "询问行程风险、排队、费用、携带物或顺序时选择 inspect_itinerary。"
         "用户要求规划且已知设置完整时，用空 patch 也可以触发更新。缺必要信息用 ask_traveler。"
         "如接口仅支持文本，请返回 JSON：更新用 action=update 和 patch，查看用 action=inspect、topic 和可选 place，"
         "追问用 action=clarify 和 question。禁止输出代码或自行编写行程结论。"

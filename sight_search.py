@@ -205,9 +205,9 @@ def _distinct_sights(candidates, existing, limit):
     return additions
 
 
-def discover_trip_sights(directory, req):
+def discover_trip_sights(directory, req, *, indoor_only=False):
     """Find extra candidates for this trip only. A candidate is never automatically mandatory."""
-    if req["days"] <= 3:
+    if req["days"] <= 3 and not indoor_only:
         return []
     info = directory["cityInfo"]
     hotels = {p["id"]: p for p in directory["hotels"]}
@@ -225,6 +225,10 @@ def discover_trip_sights(directory, req):
     near_km = min(4.5, req["maxWalk"] * 4.5 / 60 / 1.35)
     existing = directory["places"]
     nearby = sum(p["id"] not in req["avoid"] and distance(p) <= near_km for p in existing)
+    if indoor_only:
+        # A first pass left an unscheduled day. Probe one more bounded set of
+        # distinct indoor venues, even when outdoor landmarks are plentiful.
+        target = nearby + 8
     if nearby >= target:
         return []
     try:
@@ -235,7 +239,7 @@ def discover_trip_sights(directory, req):
     extra = []
     if info.get("countryCode") == "CN" and key:
         extra = _nearby_amap(info, anchors, key, target - nearby)
-    elif info.get("countryCode") != "CN" and sum(distance(p) <= near_km for p in guide) < target:
+    elif not indoor_only and info.get("countryCode") != "CN" and sum(distance(p) <= near_km for p in guide) < target:
         def load():
             return [poi._record(p) for p in poi._osm_candidates(info) if p["role"] == "s"]
         extra = providers._cached(("trip-osm", info["id"]), 86400, load)
@@ -248,6 +252,8 @@ def discover_trip_sights(directory, req):
         # Localized guide listings can be reconciled with the map's Chinese POI names.
         guide = [p for p in guide if re.search(r"[\u4e00-\u9fff]", p["name"])]
     candidates = sorted([*extra, *guide], key=rank)
+    if indoor_only:
+        candidates = [p for p in candidates if p.get("indoor") and distance(p) <= 7]
     return [dict(p, discovered=True) for p in _distinct_sights(candidates, existing, target - nearby)]
 
 

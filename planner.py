@@ -8,7 +8,7 @@ from math import ceil, cos, hypot, isfinite, radians
 import re
 
 from places import PLACES, catalog
-from schemas import MAX_TRIP_DAYS
+from schemas import DayRule, MAX_TRIP_DAYS
 
 
 # Retain the original default-city lookup for callers importing it directly.
@@ -113,6 +113,17 @@ def validate(req, directory=None):
     r["must"] = set(r.get("must", []))
     if r["must"] - r["_places"].keys():
         raise ValueError(f"必去地点中有不属于{city['name']}目录的地点。")
+    rules = r.get("dayRules", [])
+    if not isinstance(rules, list) or len(rules) > r["days"]:
+        raise ValueError("请为每一天提供至多一条设置。")
+    r["_rules"] = {}
+    for item in rules:
+        rule = DayRule.model_validate(item)
+        if rule.day > r["days"] or rule.day in r["_rules"]:
+            raise ValueError("请检查单日设置是否重复或超出旅行日期。")
+        if set(rule.avoid) - r["_places"].keys():
+            raise ValueError(f"第 {rule.day} 天要移除的景点不在{city['name']}目录中。")
+        r["_rules"][rule.day] = rule
     r["interests"] = {INTERESTS.get(t, t) for t in r.get("interests", [])}
     if r.get("lunch"):
         meal = r["lunch"]
@@ -312,7 +323,11 @@ class DaySearch:
         self.places = req["_places"]
         self.closure_id = req["_cityInfo"]["closureId"]
         self.crowded_ids = req["_cityInfo"]["crowdedIds"]
-        self.limit, self.rest = PACE[req["pace"]]
+        rule = req.get("_rules", {}).get(day_num)
+        self.limit, self.rest = PACE[(rule and rule.pace) or req["pace"]]
+        # A requested shelter window is a constraint, not a precipitation forecast.
+        self.shelter = (range(rule.rainStart, rule.rainEnd + 1)
+                        if rule and rule.rainStart is not None else range(0))
         self.weather = {v["hour"]: v for v in (ctx.get("weather") or {}).get(day.isoformat(), [])
                         if isinstance(v, dict) and isinstance(v.get("hour"), int)}
         self.venues = dict(ctx.get("venues") or {})
@@ -323,6 +338,8 @@ class DaySearch:
             self.fixed = None
         self.meal_due = bool(self.fixed) or (req["startMin"] <= 12*60 and req["endMin"] >= 13*60)
         self.avoid = set(ctx.get("avoid") or ()) & self.places.keys()
+        if rule:
+            self.avoid.update(rule.avoid)
         self.reasons = {pid: "按用户要求跳过" for pid in self.avoid}
         self.scenario = req["scenario"]
 
@@ -332,12 +349,15 @@ class DaySearch:
             return max(0.85, val or 0)
         return val
 
+    def wet(self, hour):
+        return hour in self.shelter or (self.rain(hour) or 0) >= .65
+
     def options(self, a, b, departure):
         hour = departure // 60
-        wet = max(self.rain(hour) or 0, self.rain((departure + 10) // 60) or 0) >= .65
+        wet = self.wet(hour) or self.wet((departure + 10) // 60)
         choices = self.leg(a, b, self.day.isoformat(), departure, wet)
         return [v for v in choices if v["mode"] != "bike" or all(
-            (self.rain(h) or 0) < .65 for h in range(hour, (departure + v["minutes"] - 1) // 60 + 1))]
+            not self.wet(h) for h in range(hour, (departure + v["minutes"] - 1) // 60 + 1))]
 
     def homeward(self, origin, departure, spent):
         return next((v for v in self.options(origin, self.hotel, departure)
@@ -398,6 +418,9 @@ class DaySearch:
         end = entry + p["minutes"]
         if entry > minutes(p["lastEntry"]) or end > minutes(p["closing"]):
             self.reasons.setdefault(pid, "入场或游览时间不足")
+            return None
+        if not p["indoor"] and self.shelter and arrive < 60 * self.shelter.stop and end > 60 * self.shelter.start:
+            self.reasons.setdefault(pid, "与当天指定的避雨时段冲突")
             return None
         rainfall = [self.rain(h) for h in range(entry//60, (end-1)//60+1)]
         if not p["indoor"] and any(v is not None and v >= .65 for v in rainfall):
@@ -473,23 +496,38 @@ class DaySearch:
         return best
 
 
-def replan_info(r, first):
+def day_endpoints(r, day_num):
+    origin = (r.get("arrival") or r["hotel"]) if day_num == 1 else r["nightHotels"][day_num - 2]
+    endpoint = (r.get("departure") if day_num == r["days"] else None) or r["nightHotels"][day_num - 1]
+    return origin, endpoint
+
+
+def replan_info(r, first, focus=None):
     update = r.get("replan")
-    if not update:
+    if not update and not focus:
         return None, []
-    if not isinstance(update, dict):
-        raise ValueError("途中改线信息格式不正确。")
-    day_num = number(update.get("day", 1), "当前行程天数", 1, r["days"])
-    now = minutes(update.get("time", ""))
-    if now < r["startMin"] or not isinstance(update.get("at"),str) or update["at"] not in r["_points"]:
-        raise ValueError("请确认当前时间与所在地点。")
+    if update:
+        if not isinstance(update, dict):
+            raise ValueError("途中改线信息格式不正确。")
+        day_num = number(update.get("day", 1), "当前行程天数", 1, r["days"])
+        if focus and focus < day_num:
+            raise ValueError("不能重排已结束的日期，请选择当前或之后的行程。")
+        now = minutes(update.get("time", ""))
+        if now < r["startMin"] or not isinstance(update.get("at"),str) or update["at"] not in r["_points"]:
+            raise ValueError("请确认当前时间与所在地点。")
+        update = {**update, "number": day_num, "now": now}
     prior = r.get("priorPlan")
     prior_days = prior.get("days") if isinstance(prior, dict) else None
-    if not isinstance(prior_days, list) or len(prior_days) < day_num:
+    through = r["days"] if focus else update["number"]
+    if not isinstance(prior_days, list) or len(prior_days) < through:
         raise ValueError("途中改线需要原行程，请先规划再修改。")
+    if focus and len(prior_days) != r["days"]:
+        raise ValueError("行程总天数已变更，请先重新规划。")
     if prior.get("city", "yuncheng") != r["city"]:
         raise ValueError("原行程与当前目的地不同，请先为本目的地生成行程。")
-    for index, old in enumerate(prior_days[:day_num]):
+    if focus and prior.get("people") != r["people"]:
+        raise ValueError("原行程人数与当前设置不一致或未记录，请先按当前人数重新计算全程费用。")
+    for index, old in enumerate(prior_days[:through]):
         if not isinstance(old, dict) or old.get("date") != (first+timedelta(days=index)).isoformat():
             raise ValueError("原行程日期与本次改线不符。")
         rows = old.get("stops")
@@ -499,6 +537,9 @@ def replan_info(r, first):
             if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
                     or row["id"] not in r["_points"]):
                 raise ValueError("原行程地点已变更，请重新规划。")
+            if focus and row["id"] == "custom" and any(
+                    row.get(key) != r["_points"]["custom"][key] for key in ("lat", "lon")):
+                raise ValueError("自定义住处的位置已更改，请先重新规划。")
             if row.get("kind") not in ("hotel", "visit", "lunch", "current"):
                 raise ValueError("原行程站点类型无效。")
             if not isinstance(row.get("name"), str):
@@ -523,10 +564,42 @@ def replan_info(r, first):
                 minutes(row.get("lastEntry"))
             minutes(row.get("start"))
             minutes(row.get("end"))
-    completed = update.get("completed")
+        if focus:
+            if old.get("number") != index + 1 or (old.get("origin"), old.get("destination")) != day_endpoints(r, index + 1):
+                raise ValueError("原行程的出发或返回地点已变更，请先重新规划。")
+            if index + 1 != focus:
+                if not old.get("returnConfirmed"):
+                    raise ValueError(f"第 {index+1} 天的返程尚未安排，请先处理该日行程。")
+                if old.get("cost") != sum(s["cost"] for s in rows):
+                    raise ValueError("原行程费用记录不一致，请重新规划。")
+                if old.get("maxWalk", 0) > r["maxWalk"]:
+                    raise ValueError(f"第 {index+1} 天的步行时长超过新上限，请先重新规划。")
+                if minutes(rows[0]["start"]) < r["startMin"] or minutes(rows[-1]["end"]) > r["endMin"]:
+                    raise ValueError(f"第 {index+1} 天的原行程与新时间冲突，请先重新规划。")
+                meal = r.get("lunch")
+                if meal and meal.get("day", index + 1) == index + 1 and not any(
+                        s["kind"] == "lunch" and s["id"] == meal["place"] and s["start"] == meal["time"]
+                        and minutes(s["end"]) == meal["minute"] + meal["minutes"] for s in rows):
+                    raise ValueError(f"第 {index+1} 天的午餐约定已改变，无法只调整第 {focus} 天。")
+    completed = (update or {}).get("completed")
     if completed is not None and (not isinstance(completed,list) or any(not isinstance(i,str) or i not in r["_places"] for i in completed)):
         raise ValueError("已完成景点列表无效。")
-    return {**update, "number":day_num, "now":now}, prior_days
+    return update, prior_days
+
+
+def planned_prefix(old, cutoff):
+    """Preserve the prior plan before a requested change, without asserting a visit took place."""
+    rows = [deepcopy(old["stops"][0])]
+    for row in old["stops"][1:]:
+        # A lunch already scheduled across the cutoff stays at its agreed time.
+        if row.get("isReturn") or (minutes(row["end"]) > cutoff and
+                                  not (row["kind"] == "lunch" and minutes(row["start"]) < cutoff)):
+            break
+        rows.append(deepcopy(row))
+    at = rows[-1]["id"]
+    ready = max(cutoff, minutes(rows[-1]["end"]))
+    return State(at, ready, rows, frozenset(s["id"] for s in rows if s["kind"] == "visit"),
+                 sum(s["cost"] for s in rows), 0, any(s["kind"] == "lunch" for s in rows))
 
 
 def day_start(r, day_num, origin, update, previous):
@@ -557,12 +630,12 @@ def day_start(r, day_num, origin, update, previous):
                  any(s["kind"]=="lunch" for s in history))
 
 
-def queue_limits(rows, deadline, meal, places_by_id=None):
+def queue_limits(rows, deadline, meal, places_by_id=None, first_mutable=0):
     """Back-propagate closing times and fixed appointments to each pending visit."""
     latest_arrival = deadline - BUFFER
     if places_by_id is None:
         places_by_id = PLACES_BY_ID
-    for index in range(len(rows) - 2, -1, -1):
+    for index in range(len(rows) - 2, first_mutable - 1, -1):
         row, following = rows[index], rows[index + 1]
         if row.get("completed") or row["kind"] in ("hotel", "current"):
             break
@@ -602,12 +675,28 @@ def plan_trip(req, ctx=None, directory=None):
     places = r["_places"]
     city = r["_cityInfo"]
     ctx = ctx or {}
-    update, previous = replan_info(r, first)
+    focus = None
+    if ctx.get("focusDay") is not None and r.get("priorPlan"):
+        focus = number(ctx["focusDay"], "调整日期", 1, r["days"])
+    update, previous = replan_info(r, first, focus)
     leg, connections = make_leg_tool(ctx, r)
     warnings, trace, tips = [], [], []
     all_used, days, exclusions = set(), [], {}
     candidates = places.keys() - set(ctx.get("avoid", []))
-    long_trip = r["days"] > 3
+    total, status = 0, "ok"
+    if focus:
+        # Reserve future days too, so today's search cannot borrow a committed
+        # fare or schedule a visit that is still on another day's itinerary.
+        for old in previous:
+            if old["number"] != focus:
+                total += old["cost"]
+                all_used.update(row["id"] for row in old["stops"] if row["kind"] == "visit")
+        if all_used.intersection(ctx.get("avoid") or ()):
+            raise ValueError("要移除的景点在保留日期中，请选择相应日期进行调整。")
+        if total > r["budget"]:
+            raise ValueError("保留其他日期的开销已超过预算，无法只调整一天。")
+        trace.append(f"仅重排第 {focus} 天，其他日期已保留 {len(all_used)} 处景点和 {total:g} 元开销。")
+    long_trip = r["days"] > 3 and not focus
     if long_trip:
         # Size daily targets by reachable round trips. More distant candidates still
         # participate in the route search (e.g. on arrival or via another stop).
@@ -615,12 +704,18 @@ def plan_trip(req, ctx=None, directory=None):
         reachable = {pid for pid in candidates if places[pid]["walkMin"] <= r["maxWalk"]
                      and any(connections(h, pid) and connections(pid, h) for h in bases)}
         paced = reachable | (r["must"] & candidates)
-    total, status = 0, "ok"
     for index in range(r["days"]):
         day = first + timedelta(days=index)
         day_num = index + 1
-        origin = (r.get("arrival") or r["hotel"]) if index == 0 else r["nightHotels"][index-1]
-        endpoint = (r.get("departure") if day_num == r["days"] else None) or r["nightHotels"][index]
+        origin, endpoint = day_endpoints(r, day_num)
+        if focus and day_num != focus:
+            old = deepcopy(previous[index])
+            days.append(old)
+            tips.extend(t for t in old.get("tips", []) if t not in tips)
+            warnings.extend(f"第 {day_num} 天：{w}" for w in old.get("warnings", []))
+            if not old.get("visitCount") and not old.get("freeDay") and status == "ok":
+                status = "partial"
+            continue
         if update and day_num < update["number"]:
             old = deepcopy(previous[index])
             old["cost"] = sum(s["cost"] for s in old["stops"])
@@ -639,16 +734,24 @@ def plan_trip(req, ctx=None, directory=None):
             total += old["cost"]
             all_used.update(s["id"] for s in old["stops"] if s["kind"]=="visit")
             continue
-        init = day_start(r, day_num, origin, update, previous[index] if update and day_num==update["number"] else None)
+        progress_today = update and day_num == update["number"]
+        frozen_count = 0
+        if focus and not progress_today and ctx.get("keepBeforeHour") is not None:
+            cutoff = number(ctx["keepBeforeHour"], "调整起始时段", 0, 23)
+            init = planned_prefix(previous[index], cutoff * 60)
+            frozen_count = len(init.stops)
+            trace.append(f"第 {day_num} 天保留 {cutoff:02d}:00 前的原定行程，未将计划标为已完成。")
+        else:
+            init = day_start(r, day_num, origin, update, previous[index] if progress_today else None)
         remaining = r["budget"]-total
         # Spread flexible costs across days. Retry with the whole remaining sum
         # if a daily share prevents lunch or leaves an empty itinerary.
-        days_left = r["days"]-index
+        days_left = 1 if focus else r["days"]-index
         available = candidates - all_used
         outing_days = min(days_left, max(1, len(paced - all_used))) if long_trip else days_left
         share = init.cost + max(0,remaining-init.cost)/outing_days
         search = DaySearch(r, ctx, day, day_num, leg, share, all_used, endpoint)
-        can_leave_open = (long_trip and not search.fixed and origin == endpoint == init.at
+        can_leave_open = (r["days"] > 3 and not search.fixed and origin == endpoint == init.at
                           and origin in r["nightHotels"] and all(s["id"] == origin and not s["cost"]
                           and s["kind"] in {"current", "hotel"} for s in init.stops))
         if long_trip:
@@ -705,7 +808,7 @@ def plan_trip(req, ctx=None, directory=None):
             ending = stop(r["_points"], best.at, "current", r["_points"][best.at]["name"],
                           best.time, best.time, tip=f"返程待安排，请核对前往{target_name}的交通。")
         rows = best.stops+[ending]
-        queue_limits(rows, r["endMin"], search.fixed, places)
+        queue_limits(rows, r["endMin"], search.fixed, places, frozen_count)
         day_cost = sum(s["cost"] for s in rows)
         total += day_cost
         if overdue or total > r["budget"]:
@@ -726,6 +829,9 @@ def plan_trip(req, ctx=None, directory=None):
         rain_hours = [h for h in range(r["startMin"]//60,r["endMin"]//60+1)
                       if search.rain(h) is not None and search.rain(h)>=.4]
         day_tips = []
+        if search.shelter:
+            window = f"{search.shelter.start:02d}:00–{search.shelter.stop-1:02d}:59"
+            day_tips.append(f"第 {day_num} 天按避雨要求，在 {window} 避开露天游览和骑行。")
         if rain_hours:
             day_tips.append("预计部分时段有雨，带折叠伞，提前确认上下车地点。")
         if outdoor:
@@ -785,7 +891,8 @@ def plan_trip(req, ctx=None, directory=None):
                      "warnings":day_warnings,"tips":day_tips})
         if home is None and day_num < r["days"]:
             warnings.append("当晚尚未抵达住处，后续日期需在确认住宿和交通后重新安排。")
-            break
+            if not focus:
+                break
     for pid in sorted(r["must"]-all_used):
         if status=="ok":
             status="partial"
@@ -796,6 +903,7 @@ def plan_trip(req, ctx=None, directory=None):
         trace.append("按用户要求跳过："+"、".join(places[pid]["name"] for pid in sorted(skipped))+"。")
     unpriced = sum(s.get("feeKnown") is False for d in days for s in d["stops"] if s["kind"] == "visit")
     return {"city":city["id"],"cityName":city["name"],"status":status,"days":days,"totalCost":total,"budget":r["budget"],
+            "people":r["people"],
             "unpricedVisits":unpriced,
             "maxWalk":max(d.get("maxWalk",0) for d in days),"visitCount":len(all_used),
             "costBreakdown":{key:sum(d.get("costBreakdown",{}).get(key,0) for d in days)

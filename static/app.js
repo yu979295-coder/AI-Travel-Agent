@@ -13,6 +13,7 @@ const glyphs = {
   home: ['m3 11 9-8 9 8M5 10v10h14V10m-9 10v-7h4v7'],
   tune: ['M3 7h9m4 0h5M3 17h4m4 0h10','M12 4v6M7 14v6'],
   down: ['m5 8 7 7 7-7'],
+  check: ['m5 12 5 5 9-10'],
   cloud: ['M7 18a5 5 0 0 1-1-9.9 6 6 0 0 1 11.5-1.5A5.7 5.7 0 0 1 18 18H7Z'],
   clock: ['M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z','M12 6v6l4 2'],
   map: ['m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Zm6-3v15m6-12v15'],
@@ -31,6 +32,31 @@ const UiIcon = {
   render() {
     return h('svg', { class: 'icon', viewBox:'0 0 24 24', width:this.size, height:this.size, 'aria-hidden':true },
       (glyphs[this.name] || glyphs.pin).map(d => h('path', {d})));
+  }
+};
+
+const RunSteps = {
+  template:'#run-steps-template',
+  props:{steps:{type:Array,required:true},active:Boolean},
+  computed:{
+    current(){return this.steps.find(step=>step.status==='running');},
+    failed(){return this.steps.some(step=>step.status==='error');},
+    notices(){return this.steps.filter(step=>step.status==='notice').length;}
+  },
+  methods:{
+    label(status){return ({running:'进行中',done:'已完成',notice:'有提示',error:'未完成'})[status];},
+    reveal(event){
+      const log=event.target,history=log.closest('.chat-history');
+      if(!history || this.active || !log.open)return;
+      const box=log.getBoundingClientRect(),panel=history.getBoundingClientRect();
+      const overflow=Math.min(box.bottom-panel.bottom,box.top-panel.top);
+      if(overflow>0)history.scrollTop+=overflow;
+    },
+    duration(ms){
+      if(!Number.isFinite(ms))return '';
+      if(ms<1)return '不到 1 毫秒';
+      return ms>=1000?(ms/1000).toFixed(1)+' 秒':Math.round(ms)+' 毫秒';
+    }
   }
 };
 
@@ -198,14 +224,36 @@ function formatData(item){
   return Object.entries(item).map(([k,v])=>typeof v==='string'?v:k+' '+JSON.stringify(v)).join(' · ');
 }
 function safeText(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-async function api(url,body){
-  const res=await fetch(url,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+async function api(url,body,headers={}){
+  const res=await fetch(url,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
   let json;try{json=await res.json();}catch{throw new Error('服务暂时无法返回数据，请检查本地服务后重试。');}
   if(!res.ok) {
     const detail=json?.detail || json?.error || json?.message;
-    throw new Error(typeof detail==='string'?detail:'请求未通过校验，请检查出行设置。');
+    const error=new Error(typeof detail==='string'?detail:'请求未通过校验，请检查出行设置。');
+    error.steps=Array.isArray(json?.steps)?json.steps:[];
+    throw error;
   }
   return json;
+}
+
+// Progress is optional. Keep one poll in flight and let the POST supply the final record.
+function monitorRun(runId,update){
+  const controller=new AbortController();
+  const {signal}=controller;
+  const poll=async()=>{
+    try{
+      const response=await fetch('/api/runs/'+runId,{cache:'no-store',signal});
+      if(!response.ok)return;
+      const {steps}=await response.json();
+      if(!signal.aborted && Array.isArray(steps) && steps.length)update(steps);
+    }catch{
+      // A failed progress request must never interrupt a trip update.
+    }finally{
+      if(!signal.aborted)timer=setTimeout(poll,500);
+    }
+  };
+  let timer=setTimeout(poll,500);
+  return ()=>{clearTimeout(timer);controller.abort();};
 }
 
 async function fetchCatalog(city) {
@@ -246,12 +294,20 @@ const app=createApp({
       lunchEnabled:false,lunch:{place:'',time:'12:00',minutes:50},nightHotels:[],selectedNight:1,
       customHotel:{id:'custom',name:'',lat:'',lon:''},locateHint:'',
       plan:null,dayIndex:0,tab:'map',focusId:'',diffs:[],lastRequest:null,planExtraIds:[],journeyContext:{key:'',reports:[],progress:null},
-      dialog:'',dialogError:'',chatText:'',messages:[],chatMode:'',chatExamples:['今天会下雨吗','出发那天穿什么','我想轻松一点','下午下雨了，帮我重排'],
+      dialog:'',dialogError:'',chatText:'',messages:[],chatMode:'',
+      dayRules:[],diffDay:0,liveSteps:[],planErrorSteps:[],dialogErrorSteps:[],cancelProgress:null,
       progress:{day:1,time:'13:00',at:'',completed:[],scenario:'normal'},toast:'',toastTimer:0
     };
   },
   computed:{
     destinations(){return this.catalog.destinations || [];},
+    chatExamples(){
+      const suggestions=['今天会下雨吗','预算调到800元，明天会下雨吗'];
+      if(this.plan){
+        suggestions.push('第'+(this.dayIndex+1)+'天轻松一点','下午下雨了，帮我重排');
+      }else suggestions.push('出发那天穿什么','我想轻松一点');
+      return suggestions;
+    },
     cityInfo(){return this.catalog.cityInfo || {};},
     cityName(){return this.cityInfo.name || '';},
     coverStyle(){return this.activeCover.cover ? {'--destination-cover':'url('+JSON.stringify(this.activeCover.cover)+')'} : {};},
@@ -324,16 +380,50 @@ const app=createApp({
     dayTips(){return [...new Set([...(this.plan?.tips || []),...(this.activeDay?.tips || [])])];}
   },
   watch:{
-    nightCount(count){this.selectedNight=Math.min(this.selectedNight,Math.max(1,count));}
+    nightCount(count){this.selectedNight=Math.min(this.selectedNight,Math.max(1,count));},
+    'form.days'(days){this.dayRules=this.dayRules.filter(rule=>rule.day<=days);}
   },
   mounted(){
     const city=new URLSearchParams(window.location.search).get('city') || '';
     this.loadCatalog(city);
     document.getElementById('setup')?.addEventListener('invalid',e=>{const d=e.target.closest('details');if(d)d.open=true;},true);
   },
-  beforeUnmount(){clearTimeout(this.toastTimer);},
+  beforeUnmount(){clearTimeout(this.toastTimer);this.cancelProgress?.();},
   methods:{
     money,formatData,legFare,freeDayNote,
+    async runAgent(url,payload){
+      this.cancelProgress?.();
+      this.liveSteps=[];
+      const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+      const cancel=monitorRun(id,steps=>{
+        const added=steps.length>this.liveSteps.length;
+        if(this.busy==='plan' && !this.liveSteps.length)this.scrollRoute();
+        const chat=this.$refs.historyEl;
+        const atBottom=chat && chat.scrollHeight-chat.scrollTop-chat.clientHeight<40;
+        this.liveSteps=steps;
+        if(added && this.busy==='chat' && atBottom)this.scrollChat();
+      });
+      this.cancelProgress=cancel;
+      try{
+        return await api(url,payload,{'X-Run-Id':id});
+      }finally{
+        cancel();
+        if(this.cancelProgress===cancel){this.cancelProgress=null;this.liveSteps=[];}
+      }
+    },
+    ruleLabel(rule){
+      const parts=[];
+      if(rule.pace)parts.push(paces.find(p=>p.id===rule.pace)?.name);
+      if(rule.rainStart!=null && rule.rainEnd!=null){
+        const end=rule.rainEnd===23?'24:00':(rule.rainEnd+1)+':00';
+        parts.push(rule.rainStart+':00–'+end+' 避雨');
+      }
+      if(rule.avoid?.length){
+        const points=[...(this.catalog.places || []),...this.extraSights];
+        parts.push('跳过'+rule.avoid.map(id=>points.find(p=>p.id===id)?.name || '指定景点').join('、'));
+      }
+      return parts.join(' · ');
+    },
     pointSource(p){return /^https:\/\/(?:[a-z-]+\.(?:wikivoyage|wikipedia)\.org|www\.openstreetmap\.org|(?:www\.)?(?:amap|gaode)\.com)\//.test(p.source || '')?p.source:'';},
     sightSource(p){
       const url=travelSourceUrl(p.source);
@@ -445,6 +535,8 @@ const app=createApp({
     },
     requestBody(){
       const r={...this.form,must:[...this.form.must],avoid:[...this.form.avoid],interests:[...this.form.interests]};
+      const rules=this.dayRules.filter(rule=>rule.day<=r.days);
+      if(rules.length)r.dayRules=rules;
       if(!r.arrival)delete r.arrival;
       if(!r.departure)delete r.departure;
       if(this.lunchEnabled)r.lunch={...this.lunch};
@@ -456,7 +548,7 @@ const app=createApp({
         if(this.journeyContext.reports.length)r.reports=[...this.journeyContext.reports];
         if(this.journeyContext.progress)r.replan={...this.journeyContext.progress};
       }
-      const referenced=new Set([...r.must,...r.avoid,r.lunch?.place,...(r.reports || []).map(report=>report.place),
+      const referenced=new Set([...r.must,...r.avoid,...rules.flatMap(rule=>rule.avoid || []),r.lunch?.place,...(r.reports || []).map(report=>report.place),
         r.replan?.at,...(r.replan?.completed || [])]);
       const base=this.catalog.places || [];
       r.extraPlaceIds=this.extraSights.filter(p=>referenced.has(p.id) && !base.some(b=>b.id===p.id)).map(p=>p.id);
@@ -472,6 +564,7 @@ const app=createApp({
       const next={...defaults(this.catalog.cityId),...req};
       const clean={};for(const key of Object.keys(defaults()))clean[key]=next[key];
       clean.must=Array.isArray(clean.must)?clean.must:[];clean.avoid=Array.isArray(clean.avoid)?clean.avoid:[];clean.interests=Array.isArray(clean.interests)?clean.interests:[];
+      this.dayRules=Array.isArray(req.dayRules)?req.dayRules.filter(rule=>rule.day<=clean.days):[];
       this.form=clean;this.lunchEnabled=Boolean(req.lunch);if(req.lunch)this.lunch={...req.lunch};
       this.nightHotels=Array.isArray(req.nightHotels)?req.nightHotels.map(hotel=>hotel===req.hotel?'':hotel):[];
       if(req.customHotel)this.customHotel={...req.customHotel};
@@ -515,15 +608,16 @@ const app=createApp({
     setPace(id){this.form.pace=id;this.form.maxWalk=({easy:30,normal:45,full:60})[id];},
     async generate(){
       if(this.busy || !this.catalogReady)return;
+      this.planErrorSteps=[];
       const req=this.requestBody();this.error=this.sanity(req);if(this.error){if(!req.hotel)this.focusHotel();return;}
       this.busy='plan';
       try{
         const payload=req.replan && this.plan?.planId?{...this.withPlanSights(req),priorPlan:{planId:this.plan.planId}}:req;
-        const result=await api('/api/plan',payload);
+        const result=await this.runAgent('/api/plan',payload);
         this.fillRequest(req);this.setPlan(result,this.requestBody(),req.replan?req.replan.day-1:0,payload.extraPlaceIds);
         this.notify('行程已生成');this.scrollRoute();
       }
-      catch(e){this.error=e.message;}
+      catch(e){this.error=e.message;this.planErrorSteps=e.steps || [];}
       finally{this.busy='';}
     },
     async demo(){
@@ -537,7 +631,16 @@ const app=createApp({
         if(!this.extraSights.some(p=>p.id===point.id))this.extraSights.push(point);
       }
       this.dayIndex=Math.max(0,Math.min(day,result.days.length-1));
-      this.diffs=this.lastRequest && tripKey(this.lastRequest)===tripKey(req)?compareDay(this.plan,result,this.dayIndex):[];
+      this.diffDay=this.dayIndex+1;
+      const sameTrip=this.lastRequest && tripKey(this.lastRequest)===tripKey(req);
+      this.diffs=sameTrip?compareDay(this.plan,result,this.dayIndex):[];
+      if(sameTrip){
+        const before=this.lastRequest.dayRules?.find(rule=>rule.day===this.diffDay);
+        const after=req.dayRules?.find(rule=>rule.day===this.diffDay);
+        if(JSON.stringify(before)!==JSON.stringify(after)){
+          this.diffs.unshift(after?this.ruleLabel(after):'本日恢复全程设置。');
+        }
+      }
       this.plan=result;this.lastRequest=JSON.parse(JSON.stringify(req));this.planExtraIds=[...usedExtraIds];this.focusId='';this.tab=result.days.some(d=>d.stops?.length)?'timeline':'guide';
       this.error='';
     },
@@ -567,12 +670,13 @@ const app=createApp({
     async scrollChat(){await nextTick();const el=this.$refs.historyEl;if(el)el.scrollTop=el.scrollHeight;},
     async sendChat(){
       const message=this.chatText.trim();if(!message || this.busy)return;
-      const history=this.messages.slice(-8).map(m=>({...m}));this.messages.push({role:'user',content:message});this.chatText='';this.dialogError='';this.busy='chat';this.scrollChat();
+      const history=this.messages.slice(-8).map(({role,content})=>({role,content}));this.messages.push({role:'user',content:message});this.chatText='';this.dialogError='';this.busy='chat';this.scrollChat();
       try{
         const req=this.requestBody();
         const sameTrip=this.lastRequest && tripKey(req)===tripKey(this.lastRequest);
         const prior=sameTrip && this.plan?.planId?{planId:this.plan.planId}:null;
-        const out=await api('/api/chat',{message,request:prior?this.withPlanSights(req):req,history,priorPlan:prior});
+        const activeDay=prior?this.dayIndex+1:1;
+        const out=await this.runAgent('/api/chat',{message,request:prior?this.withPlanSights(req):req,history,priorPlan:prior,activeDay});
         const destination=out.request?.city;
         const usedExtraIds=out.request?.extraPlaceIds || [];
         if(!out.readOnly && destination && destination!==this.catalog.cityId){
@@ -581,10 +685,14 @@ const app=createApp({
           this.messages.push({role:'user',content:message});
         }
         if(!out.readOnly)this.fillRequest(out.request);
-        this.messages.push({role:'assistant',content:String(out.reply || '已更新出行设置。')});
+        this.messages.push({role:'assistant',content:String(out.reply || '已更新出行设置。'),steps:out.steps});
         this.chatMode=out.engine?'处理方式 · '+out.engine:'';
-        if(out.plan){this.setPlan(out.plan,this.requestBody(),this.dayIndex,usedExtraIds);this.notify('行程已随对话更新');}
-      }catch(e){this.dialogError=e.message;this.chatText=message;this.messages.pop();}
+        if(out.plan){
+          const target=out.focusDay?out.focusDay-1:this.dayIndex;
+          this.setPlan({...out.plan,steps:out.steps},this.requestBody(),target,usedExtraIds);
+          this.notify(out.focusDay?'第 '+out.focusDay+' 天行程已更新':'行程已随对话更新');
+        }
+      }catch(e){this.dialogError=e.message;this.dialogErrorSteps=e.steps || [];this.chatText=message;this.messages.pop();}
       finally{this.busy='';this.scrollChat();}
     },
     openReplan(){
@@ -599,14 +707,14 @@ const app=createApp({
       if(this.busy || !this.plan)return;
       const completed=this.progress.completed.filter(id=>this.progressVisits.some(s=>s.id===id && s.end<=this.progress.time));
       const current=this.requestBody(),sameTrip=tripKey(current)===tripKey(this.lastRequest);
-      const req={...this.lastRequest,...(sameTrip?{must:current.must,avoid:current.avoid,extraPlaceIds:current.extraPlaceIds}:{}),
+      const req={...this.lastRequest,...(sameTrip?{must:current.must,avoid:current.avoid,extraPlaceIds:current.extraPlaceIds,dayRules:current.dayRules}:{}),
         transportPreference:this.form.transportPreference,scenario:this.progress.scenario,replan:{day:this.progress.day,time:this.progress.time,at:this.progress.at,completed}};
       this.dialogError='';this.busy='replan';
       try{
         const payload=this.withPlanSights(req);
-        const res=await api('/api/plan',{...payload,priorPlan:{planId:this.plan.planId}});
+        const res=await this.runAgent('/api/plan',{...payload,priorPlan:{planId:this.plan.planId}});
         this.fillRequest(req);this.setPlan(res,this.requestBody(),this.progress.day-1,payload.extraPlaceIds);this.closeDialog();this.notify('剩余行程已重新计算');this.scrollRoute();
-      }catch(e){this.dialogError=e.message;}
+      }catch(e){this.dialogError=e.message;this.dialogErrorSteps=e.steps || [];}
       finally{this.busy='';}
     },
     notify(text){clearTimeout(this.toastTimer);this.toast=text;this.toastTimer=setTimeout(()=>this.toast='',2400);},
@@ -645,5 +753,6 @@ const app=createApp({
   }
 });
 app.component('ui-icon',UiIcon);
+app.component('run-steps',RunSteps);
 app.component('route-map',RouteMap);
 app.mount('#app');

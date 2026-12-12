@@ -66,7 +66,7 @@
           </div>
           <div v-if="form.hotel==='custom'" class="custom-lodging"><div class="field"><label for="custom-hotel">酒店或地标名称</label><div class="lookup-row"><input id="custom-hotel" v-model.trim="customHotel.name" :placeholder="'输入'+cityName+'的住宿地标'" required @input="clearCoordinates"><button type="button" class="outline-btn" @click="locateHotel" :disabled="!!busy || !customHotel.name">定位</button></div></div><div class="field-row"><div class="field"><label for="custom-lat">纬度</label><input id="custom-lat" :min="cityInfo.bounds?.[1]" :max="cityInfo.bounds?.[3]" placeholder="纬度" step="any" type="number" v-model="customHotel.lat" required></div><div class="field"><label for="custom-lon">经度</label><input id="custom-lon" :min="cityInfo.bounds?.[0]" :max="cityInfo.bounds?.[2]" placeholder="经度" step="any" type="number" v-model="customHotel.lon" required></div></div><p class="inline-hint" v-if="cityInfo.dynamic && !locateHint">手动填写时请使用 GPS 经纬度（WGS84）。</p><p class="inline-hint" v-if="locateHint">{{ locateHint }}</p></div>
           <div class="field-row">
-            <div class="field date"><label for="date">出发日期</label><input type="date" id="date" v-model="form.date" required></div>
+            <div class="field date"><label for="date">出发日期</label><input type="date" id="date" v-model="form.date" @input="dayRules=[]" required></div>
             <div class="field"><label for="days">游玩天数</label><select id="days" v-model.number="form.days"><option v-for="n in maxTripDays" :key="n" :value="n">{{ n }} 天</option></select></div>
           </div>
           <div class="field-row">
@@ -87,6 +87,13 @@
             <p class="transport-hint">{{ transportHints[form.transportPreference] }}</p>
           </div>
           <div class="field"><label>旅行节奏</label><div class="segmented" aria-label="旅行节奏"><button type="button" v-for="p in paces" :key="p.id" :aria-pressed="form.pace===p.id" :class="{on: form.pace===p.id}" @click="setPace(p.id)">{{ p.name }}</button></div></div>
+          <section class="day-rules" v-if="dayRules.length" aria-label="单日安排">
+            <h3>单日安排</h3>
+            <div v-for="rule in dayRules" :key="rule.day">
+              <strong>第 {{ rule.day }} 天</strong><span>{{ ruleLabel(rule) }}</span>
+              <button type="button" :aria-label="'清除第 '+rule.day+' 天的单日安排'" @click="dayRules=dayRules.filter(item=>item.day!==rule.day)"><ui-icon name="close" :size="14"></ui-icon></button>
+            </div>
+          </section>
           <details class="settings-more"><summary><span><ui-icon name="tune" :size="16"></ui-icon>偏好、抵离地点与约定</span><ui-icon name="down" :size="15"></ui-icon></summary>
             <div class="details-body">
               <div class="field-row"><div class="field"><label for="arrival">首日出发点</label><select id="arrival" v-model="form.arrival"><option value="">从住处出发</option><option v-for="s in transit" :key="s.id" :value="s.id">{{ s.name }}</option></select></div><div class="field"><label for="departure">末日终点</label><select id="departure" v-model="form.departure"><option value="">回到住处</option><option v-for="s in transit" :key="s.id" :value="s.id">{{ s.name }}</option></select></div></div>
@@ -126,6 +133,7 @@
           <button class="btn primary wide" type="submit" :disabled="!!busy || !catalogReady"><ui-icon :name="busy==='plan'?'clock':'route'" :size="18"></ui-icon>{{ busy==='plan'?(form.days>3?'正在补搜景点并核算路线…':'正在核算路线…'):plan?'重新生成行程':'生成我的行程' }}<ui-icon name="arrow" :size="16"></ui-icon></button>
           <p v-if="plan && dirty" class="inline-hint">设置已修改，重新生成后生效。</p>
           <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
+          <run-steps v-if="error && planErrorSteps.length" :steps="planErrorSteps"></run-steps>
           </fieldset>
         </form>
       </aside>
@@ -134,6 +142,8 @@
           <div class="route-head"><div><p class="section-eyebrow"><span class="ink-dot"></span>{{ plan?'我的行程':'目的地预览' }}</p><h2>{{ cityName+(plan?'旅行路线':'目的地地图') }}</h2></div>
             <button v-if="plan" class="outline-btn" @click="downloadCard" :disabled="!!busy"><ui-icon name="download" :size="16"></ui-icon><span>离线卡片</span></button>
           </div>
+          <run-steps v-if="liveSteps.length && (busy==='plan' || !dialog)" :steps="liveSteps" active></run-steps>
+          <run-steps v-else-if="plan?.steps?.length" :key="plan.planId" :steps="plan.steps"></run-steps>
           <div v-if="plan" class="plan-summary"><div><small>{{ hasFreeDays?'全队已排项目预计':plan.unpricedVisits?'全队预计（另计门票）':'全队全程预计' }}</small><strong>¥{{ money(plan.totalCost) }}</strong></div><div><small>本日景点</small><strong>{{ dayVisits }} <i>处</i></strong></div><div v-if="activeDay?.freeDay"><small>当日安排</small><strong>自由活动</strong></div><div v-else><small>{{ transit.some(s=>s.id===activeDay?.destination)?'预计到站':'预计回住处' }}</small><strong>{{ activeDay?.returnConfirmed===false?'返程待安排':activeDay?.returnTime || '待确认' }}</strong></div></div>
           <nav aria-label="行程视图" class="view-tabs"><button v-for="t in tabs" :key="t.id" type="button" :class="{active:tab===t.id}" :aria-pressed="tab===t.id" @click="tab=t.id"><ui-icon :name="t.icon" :size="16"></ui-icon>{{ t.name }}</button></nav>
           <p v-if="tripCoverage" class="trip-coverage">{{ tripCoverage }}</p>
@@ -177,7 +187,7 @@
             <div class="guide-section"><h3><ui-icon name="alert"></ui-icon>避雷与提醒</h3><ul><li v-for="s in dayWarnings" :key="s">{{ s }}</li></ul><p v-if="!dayWarnings.length">本次规划未记录额外提醒。</p></div><div class="guide-section" v-if="plan.costBreakdown"><h3>预算与游玩强度</h3><p>全队交通约 ¥{{ money(plan.costBreakdown.transport) }}，用餐约 ¥{{ money(plan.costBreakdown.meals) }}，{{ plan.unpricedVisits?'另有 '+plan.unpricedVisits+' 处景点门票待核实':'门票约 ¥'+money(plan.costBreakdown.tickets) }}。本日预计花费 ¥{{ money(activeDay?.cost) }}，最长连续步行 {{ activeDay?.maxWalk || 0 }} 分钟。</p></div><button class="outline-btn" @click="openDialog('sources')"><ui-icon name="info" :size="15"></ui-icon>查看规划依据</button></template>
           </div>
           <div v-if="plan && plan.status!=='ok'" class="result-alert" role="status"><ui-icon name="alert" :size="17"></ui-icon><span>{{ plan.status==='infeasible'?'当前条件无法组成可行路线。':'有部分要求尚待调整。' }}{{ plan.warnings?.[0] || '请查看旅途锦囊或调整设置。' }}</span></div>
-          <div v-if="plan && diffs.length" class="changes"><strong>本次调整</strong><p v-for="s in diffs" :key="s">{{ s }}</p></div>
+          <div v-if="plan && diffs.length && dayIndex+1===diffDay" class="changes"><strong>本次调整 · 第 {{ diffDay }} 天</strong><p v-for="s in diffs" :key="s">{{ s }}</p></div>
           <div class="data-note"><ui-icon name="info" :size="13"></ui-icon><span>{{ sourceSummary }}</span><button class="text-btn" @click="openDialog('sources')">来源</button></div>
         </article>
         <article class="assistant-card"><span class="assistant-icon"><ui-icon name="chat" :size="25"></ui-icon></span><div><h3>问问旅行助手</h3><p>查天气、问穿搭，或从当前位置重新规划。</p></div><button class="round-arrow" aria-label="打开旅行助手对话" @click="openDialog('chat')"><ui-icon name="arrow" :size="19"></ui-icon></button></article>
@@ -189,9 +199,17 @@
   <dialog ref="dialogEl" @close="dialog=''" @click="dismissBackdrop">
     <div class="dialog-header"><h2>{{ ({chat:'旅行助手',sources:'规划依据',replan:'从当前位置重排'})[dialog] }}</h2><button class="icon-btn" @click="closeDialog" aria-label="关闭"><ui-icon name="close"></ui-icon></button></div>
     <div v-if="dialog==='chat'" class="dialog-body">
-      <div class="chat-history" ref="historyEl" aria-live="polite"><div class="chat-bubble bot">想知道{{ cityName }}什么时候会下雨、出发那天怎么穿？直接问我就行。也可以告诉我住处和偏好，或让我调整行程。</div><div v-for="(m,i) in messages" :key="i" class="chat-bubble" :class="m.role==='user'?'user':'bot'">{{ m.content }}</div><div class="chat-bubble bot" v-if="busy==='chat'">正在核对条件…</div></div>
+      <div class="chat-history" ref="historyEl" aria-live="polite">
+        <div class="chat-bubble bot">想知道{{ cityName }}什么时候会下雨、出发那天怎么穿？可以边查天气边调整预算，也可以只改某一天的行程。</div>
+        <template v-for="(m,i) in messages" :key="i">
+          <div class="chat-bubble" :class="m.role==='user'?'user':'bot'">{{ m.content }}</div>
+          <run-steps v-if="m.steps?.length" :steps="m.steps"></run-steps>
+        </template>
+        <run-steps v-if="busy==='chat' && liveSteps.length" :steps="liveSteps" active></run-steps>
+      </div>
       <div class="chips chat-chips"><button class="chip" v-for="q in chatExamples" :key="q" @click="chatText=q">{{ q }}</button></div>
-      <form @submit.prevent="sendChat"><label class="sr-only" for="chat-msg">给旅行助手的消息</label><textarea id="chat-msg" rows="2" maxlength="1200" placeholder="例如：明天下午出门需要带伞吗？" v-model.trim="chatText" @keydown.ctrl.enter.prevent="sendChat"></textarea><div class="chat-submit"><small>{{ chatMode }}</small><button v-if="plan" type="button" class="text-btn" @click="closeDialog();scrollRoute()">查看当前行程</button><button class="btn primary" :disabled="!!busy || !chatText || !catalog.cityId">发送<ui-icon name="arrow" :size="15"></ui-icon></button></div></form><p v-if="dialogError" role="alert" class="inline-error">{{ dialogError }}</p>
+      <form @submit.prevent="sendChat"><label class="sr-only" for="chat-msg">给旅行助手的消息</label><textarea id="chat-msg" rows="2" maxlength="1200" placeholder="例如：明天下午出门需要带伞吗？" v-model.trim="chatText" @keydown.ctrl.enter.prevent="sendChat"></textarea><div class="chat-submit"><small>{{ busy==='chat'?'':chatMode }}</small><button v-if="plan" type="button" class="text-btn" @click="closeDialog();scrollRoute()">查看当前行程</button><button class="btn primary" :disabled="!!busy || !chatText || !catalog.cityId">{{ busy==='chat'?'处理中':'发送' }}<ui-icon :name="busy==='chat'?'clock':'arrow'" :size="15"></ui-icon></button></div></form><p v-if="dialogError" role="alert" class="inline-error">{{ dialogError }}</p>
+      <run-steps v-if="dialogError && dialogErrorSteps.length" :steps="dialogErrorSteps"></run-steps>
     </div>
     <div v-if="dialog==='sources'" class="dialog-body guide-content"><div class="guide-section"><h3>数据来源</h3><ul><li v-for="(s,i) in sourceItems" :key="i">{{ formatData(s) }}</li></ul><ul v-if="citySources.length" class="city-source-links"><li v-for="item in citySources" :key="item.url"><a :href="item.url" target="_blank" rel="noopener noreferrer">{{ item.name }} ↗</a></li></ul></div>
       <div v-if="plan" class="guide-section"><h3>这次规划的执行记录</h3><ol><li v-for="(s,i) in plan.trace" :key="i">{{ formatData(s) }}</li></ol></div></div>
@@ -200,6 +218,8 @@
       <div class="field"><label for="re-at">你现在在哪里？</label><select id="re-at" v-model="progress.at" required><option value="" disabled>选择当前位置</option><option v-for="p in replanLocations" :value="p.id" :key="p.id">{{ p.name }}</option></select></div>
       <div class="field" v-if="progressVisits.length"><label>本日已游览的景点</label><div class="chips"><button type="button" v-for="s in progressVisits" :key="s.id" class="chip" :disabled="progress.time<s.end" :class="{selected:progress.completed.includes(s.id)}" :aria-pressed="progress.completed.includes(s.id)" @click="toggleCompleted(s.id)">{{ s.name }}</button></div></div>
       <div class="field"><label for="re-scenario">最新情况</label><select id="re-scenario" v-model="progress.scenario"><option v-for="s in scenarios" :value="s.id" :key="s.id">{{ s.name }}</option></select></div>
+      <run-steps v-if="busy==='replan' && liveSteps.length" :steps="liveSteps" active></run-steps>
+      <run-steps v-if="dialogError && dialogErrorSteps.length" :steps="dialogErrorSteps"></run-steps>
       <p v-if="dialogError" role="alert" class="inline-error">{{ dialogError }}</p><button class="btn primary wide" :disabled="!!busy">{{ busy==='replan'?'重新计算中…':'重排剩余路线' }}<ui-icon name="arrow" :size="15"></ui-icon></button>
     </form>
   </dialog>
@@ -207,6 +227,28 @@
   <div class="sr-only" role="status" aria-live="polite">{{ busy?'正在处理请求':plan?'当前已生成 '+plan.days?.length+' 天计划':'' }}</div>
 </div>
 <noscript>请启用 JavaScript 以使用城市旅行规划助手。</noscript>
+<template id="run-steps-template">
+  <details class="run-steps" :open="active" :class="{active,failed}" @toggle="reveal">
+    <summary>
+      <ui-icon name="route" :size="15"></ui-icon>
+      <strong>{{ active && current ? current.title+'…' : '执行记录' }}</strong>
+      <span v-if="failed" class="run-warning">未完成</span>
+      <span v-else-if="notices" class="run-warning">{{ notices }} 项提示</span>
+      <small>{{ steps.length }} 步</small>
+      <ui-icon name="down" :size="14"></ui-icon>
+    </summary>
+    <ol>
+      <li v-for="step in steps" :key="step.id" :data-status="step.status">
+        <span class="step-state" :aria-label="label(step.status)" role="img">
+          <ui-icon :name="({running:'refresh',done:'check',notice:'info',error:'close'})[step.status]" :size="13"></ui-icon>
+        </span>
+        <strong>{{ step.title }}</strong>
+        <small>{{ duration(step.elapsedMs) }}</small>
+        <p v-if="step.detail">{{ step.detail }}</p>
+      </li>
+    </ol>
+  </details>
+</template>
 <template id="map-template">
   <div class="map-box"><svg v-if="points.length" class="geo-map" :class="{zoomed:zoom>1}" v-bind="{ viewBox: '0 0 '+width+' 300' }" role="group" aria-label="地点与行程位置示意图，选择标记可查看详情" @pointerdown="beginDrag" @pointermove="moveDrag" @pointerup="drag=null" @pointercancel="drag=null">
     <defs><pattern id="map-grid" width="60" height="50" v-bind="{patternUnits:'userSpaceOnUse'}"><path d="M60 0H0V50" fill="none" stroke="#a4b69b" stroke-width="0.8" opacity=".65"/></pattern><radialGradient id="map-tone"><stop stop-color="#eff0de"/><stop offset="1" stop-color="#e5e9d5"/></radialGradient></defs>

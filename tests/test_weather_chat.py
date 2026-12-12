@@ -148,10 +148,14 @@ class WeatherChatTest(unittest.TestCase):
     def test_explicit_replan_and_non_weather_followups_still_work(self):
         self.model.side_effect = None
         self.model.return_value = None
-        for message in ("下午下雨了", "下雨了，帮我重排", "模拟下雨", "下雨了，改去室内"):
+        for message in ("下午下雨了", "下雨了，帮我重排", "下雨了，改去室内"):
             state = understand({"request": {**TRIP, "scenario": "normal"}, "message": message})
             self.assertFalse(state.get("readOnly"))
-            self.assertEqual(state["request"]["scenario"], "rain")
+            self.assertEqual(state["request"]["scenario"], "normal")
+            self.assertEqual(state["request"]["dayRules"][0]["day"], 1)
+        simulated = understand({"request": {**TRIP, "scenario": "normal"}, "message": "模拟下雨"})
+        self.assertEqual(simulated["request"]["scenario"], "rain")
+        self.assertFalse(simulated["request"]["dayRules"])
         state = understand({"request": TRIP, "message": "那明天呢",
                             "history": [{"role": "user", "content": "我们两个人"}]})
         self.assertFalse(state.get("readOnly"))

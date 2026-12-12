@@ -41,6 +41,23 @@ class VenueReport(BaseModel):
     minutes: int = Field(default=0, ge=0, le=240)
 
 
+class DayRule(BaseModel):
+    """Only the specified day inherits these preferences and shelter hours."""
+    day: int = Field(ge=1, le=MAX_TRIP_DAYS)
+    pace: Literal["easy", "normal", "full"] | None = None
+    rainStart: int | None = Field(default=None, ge=0, le=23)
+    rainEnd: int | None = Field(default=None, ge=0, le=23)
+    avoid: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def shelter_window(self):
+        if (self.rainStart is None) != (self.rainEnd is None):
+            raise ValueError("请同时指定避雨的开始和结束时段。")
+        if self.rainStart is not None and self.rainStart > self.rainEnd:
+            raise ValueError("避雨开始时段不能晚于结束时段。")
+        return self
+
+
 class Trip(BaseModel):
     city: str = Field(default="yuncheng", min_length=1, max_length=40)
     hotel: str = Field(default="", max_length=80)
@@ -65,6 +82,7 @@ class Trip(BaseModel):
     lunch: Stopover | None = None
     replan: Progress | None = None
     reports: list[VenueReport] = Field(default_factory=list, max_length=25)
+    dayRules: list[DayRule] = Field(default_factory=list, max_length=MAX_TRIP_DAYS)
 
     @field_validator("arrival", "departure", mode="before")
     @classmethod
@@ -83,6 +101,10 @@ class Trip(BaseModel):
             raise ValueError("固定午餐日期超出这次旅行的天数。")
         if self.replan and self.replan.day > self.days:
             raise ValueError("重排日期超出这次旅行的天数。")
+        if any(rule.day > self.days for rule in self.dayRules):
+            raise ValueError("单日设置超出这次旅行的天数。")
+        if len({rule.day for rule in self.dayRules}) != len(self.dayRules):
+            raise ValueError("同一天的设置请合并后提交。")
         return self
 
     def as_request(self) -> dict:
@@ -103,6 +125,7 @@ class Turn(BaseModel):
 
 class ChatInput(BaseModel):
     message: str = Field(min_length=1, max_length=1600)
+    activeDay: int = Field(default=1, ge=1, le=MAX_TRIP_DAYS)
     request: dict = Field(default_factory=dict)
     priorPlan: dict | None = None
     history: list[Turn] = Field(default_factory=list, max_length=100)
