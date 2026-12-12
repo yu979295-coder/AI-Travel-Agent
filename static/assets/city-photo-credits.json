@@ -1,0 +1,34 @@
+{
+  "yuncheng": {
+    "cover": "/static/assets/yuncheng-photo.jpg",
+    "coverSource": "Wikimedia Commons",
+    "coverAuthor": "User: (WT-shared) HeatherP at wts wikivoyage",
+    "coverPage": "https://commons.wikimedia.org/wiki/File:Guan_Di_Temple_Yuncheng_Shanxi.JPG",
+    "coverLicense": "Public domain",
+    "coverLicenseUrl": ""
+  },
+  "xian": {
+    "cover": "/static/assets/xian-photo.jpg",
+    "coverSource": "Wikimedia Commons",
+    "coverAuthor": "xiquinhosilva",
+    "coverPage": "https://commons.wikimedia.org/wiki/File:City_wall_of_Xi%27an_51550-Xian_(27959363326).jpg",
+    "coverLicense": "CC BY 2.0",
+    "coverLicenseUrl": "https://creativecommons.org/licenses/by/2.0"
+  },
+  "hangzhou": {
+    "cover": "/static/assets/hangzhou-photo.jpg",
+    "coverSource": "Wikimedia Commons",
+    "coverAuthor": "Nat Krause",
+    "coverPage": "https://commons.wikimedia.org/wiki/File:West_Lake.JPG",
+    "coverLicense": "Public domain",
+    "coverLicenseUrl": ""
+  },
+  "chengdu": {
+    "cover": "/static/assets/chengdu-photo.jpg",
+    "coverSource": "Wikimedia Commons",
+    "coverAuthor": "FISU",
+    "coverPage": "https://commons.wikimedia.org/wiki/File:%E9%9B%AA%E5%B1%B1%E4%B8%8B%E7%9A%84%E6%88%90%E9%83%BD%E5%B8%82%E5%A4%A9%E9%99%85%E7%BA%BF_Chengdu_skyline_with_snow_capped_mountains.jpg",
+    "coverLicense": "CC BY 3.0",
+    "coverLicenseUrl": "https://creativecommons.org/licenses/by/3.0"
+  }
+}
