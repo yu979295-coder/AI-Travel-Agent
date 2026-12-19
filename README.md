@@ -2,6 +2,14 @@
 
 输入中文城市名、拼音或英文名，选定省份或国家后，助手会查找当地实景照片、景点与住宿地标，从住处出发规划 1～30 天的游览和返程。长行程会把景点分散到不同日期，景点不足时留出自由活动日。预算按全队人民币估算，未核实的门票和自由活动时自理的餐饮另计。
 
+## 界面预览
+
+![目的地与出行设置（桌面端）](docs/screenshots/home-desktop.png)
+
+| 行程时间线 | 移动端首页 |
+| --- | --- |
+| <img src="docs/screenshots/itinerary-timeline.png" width="360" alt="行程时间线" /> | <img src="docs/screenshots/home-mobile.png" width="280" alt="移动端首页" /> |
+
 ## 启动
 
 在 Windows 上双击 [start.cmd](start.cmd)，打开 [本地旅行助手](http://127.0.0.1:8787/)。需要 Python 3.12 或更高版本。首次在新机器上启动会建立虚拟环境并下载依赖。
